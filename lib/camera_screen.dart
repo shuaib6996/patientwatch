@@ -1022,18 +1022,21 @@ class _CameraScreenState extends State<CameraScreen> {
             left: 20,
             right: 20,
             child: Container(
-              padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+              padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 16),
               decoration: BoxDecoration(
                 color: _currentStatusColor,
                 borderRadius: BorderRadius.circular(8),
               ),
-              child: Text(
-                _currentStatusMessage,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 18,
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(
+                  _currentStatusMessage,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 17,
+                  ),
                 ),
               ),
             ),

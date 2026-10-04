@@ -276,12 +276,12 @@ class GestureDetectionLogic {
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              displayTitle: '⚠️ CHEST PAIN (1/2): Hold Both Hands ($elapsedSec s / ${reqSec}s)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
               holdProgress: progress,
-              holdFeedbackText: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              holdFeedbackText: '⚠️ CHEST PAIN (1/2): Hold Both Hands ($elapsedSec s / ${reqSec}s)',
               holdColor: Colors.deepOrange,
             );
           } else {
@@ -294,12 +294,12 @@ class GestureDetectionLogic {
             return const GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '✊ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist (0/3)',
+              displayTitle: '✊ CHEST PAIN (2/2): Raise Hand & Clench (0/3)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
               holdProgress: 0.50,
-              holdFeedbackText: '✊ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist 3 Times',
+              holdFeedbackText: '✊ CHEST PAIN (2/2): Raise Hand & Clench 3 Times',
               holdColor: Colors.deepOrange,
             );
           }
@@ -317,12 +317,12 @@ class GestureDetectionLogic {
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              displayTitle: '⚠️ CHEST PAIN (1/2): Hold Both Hands ($elapsedSec s / ${reqSec}s)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
               holdProgress: progress,
-              holdFeedbackText: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              holdFeedbackText: '⚠️ CHEST PAIN (1/2): Hold Both Hands ($elapsedSec s / ${reqSec}s)',
               holdColor: Colors.deepOrange,
             );
           }
@@ -385,8 +385,8 @@ class GestureDetectionLogic {
             }
 
             final titleMsg = _chestFistPhase == "WAIT_FIST"
-                ? "✊ CHEST PAIN (Step 2/2): CLENCH FIST ($_chestFistCycles/3)"
-                : "🖐 CHEST PAIN (Step 2/2): OPEN HAND ($_chestFistCycles/3)";
+                ? "✊ CHEST PAIN (2/2): CLENCH FIST ($_chestFistCycles/3)"
+                : "🖐 CHEST PAIN (2/2): OPEN HAND ($_chestFistCycles/3)";
             final cycleProg = (0.50 + (_chestFistCycles / 3.0) * 0.50).clamp(0.50, 1.0);
 
             return GestureResult(
@@ -407,12 +407,12 @@ class GestureDetectionLogic {
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '⚠️ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist (${remainingSec}s)',
+              displayTitle: '⚠️ CHEST PAIN (2/2): Raise Hand & Clench (${remainingSec}s)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
               holdProgress: 0.50,
-              holdFeedbackText: '⚠️ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist 3 Times (${remainingSec}s left)',
+              holdFeedbackText: '⚠️ CHEST PAIN (2/2): Raise Hand & Clench (${remainingSec}s left)',
               holdColor: Colors.deepOrange,
             );
           }
