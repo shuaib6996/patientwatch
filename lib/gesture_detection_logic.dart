@@ -49,10 +49,11 @@ class GestureResult {
 
 class GestureDetectionLogic {
   // Intentional hold durations required to prevent accidental triggers
-  static const int holdDurationMs = 3000;
-  static const int waterHoldDurationMs = 5000; // 5.0 seconds hold for ASL Water Sign
-  static const int chestHoldDurationMs = 7000; // 7.0 seconds hold with both hands on chest
-  static const int blanketHoldDurationMs = 7000; // 7.0 seconds hold with hands crossed on shoulders
+  static const int holdDurationMs = 6000; // 6.0 seconds hold for Washroom (✌️ 2 fingers)
+  static const int waterHoldDurationMs = 6000; // 6.0 seconds hold for ASL Water Sign
+  static const int chestBothHandsHoldMs = 3000; // 3.0 seconds hold with BOTH hands on chest (Step 1)
+  static const int chestStep2TimeoutMs = 8000; // 8.0 seconds timeout for Step 2 (3 fist clenches)
+  static const int blanketHoldDurationMs = 6000; // 6.0 seconds hold with hands crossed on shoulders
 
   // Cooldowns per gesture to prevent spamming notifications
   final Map<DetectedGesture, DateTime> _lastTriggered = {};
@@ -63,13 +64,16 @@ class GestureDetectionLogic {
   DateTime? _washroomGestureStart;
   DateTime? _blanketGestureStart;
 
-  // Chest Pain Distress tracking: 7s Hold with Both Hands + 3 Fist Close-Open Cycles
-  DateTime? _chestPainHoldStart;
-  String _chestPainPhase = "IDLE"; // "IDLE", "HOLD_7S", "WAIT_CLOSE", "WAIT_OPEN"
-  int _chestPainCycles = 0;
-  DateTime? _chestPainPhaseTime;
-  DateTime? _chestPainPumpsStartTime;
-  DateTime? _chestPainLastHandsNear;
+  // Chest Pain Distress tracking: 2-STAGE CLINICAL PROTOCOL
+  // Step 1: BOTH HANDS placed on Chest for 3.0 seconds
+  // Step 2: Raise 1 Hand and Clench Fist 3 times (3 baar muththi band) within 8.0s
+  String _chestPainStage = "IDLE"; // "IDLE", "HOLD_BOTH_HANDS", "WAIT_RAISED_FIST"
+  DateTime? _chestBothHandsStart;
+  DateTime? _chestBothHandsSeen;
+  DateTime? _chestStep2Deadline;
+  int _chestFistCycles = 0;
+  String _chestFistPhase = "WAIT_FIST"; // "WAIT_FIST", "WAIT_OPEN"
+  DateTime? _chestFistPhaseTime;
 
   // Emergency Help tracking: 3 Open-Close cycles
   int _emergencyCycles = 0;
@@ -132,13 +136,24 @@ class GestureDetectionLogic {
     final rightOpenPalm = _isOpenPalm(rightWrist, rightIndex, rightPinky, rightThumb, shoulderWidth);
     final leftFist = _isFist(leftWrist, leftIndex, leftPinky, shoulderWidth) && !leftWaterSign;
     final rightFist = _isFist(rightWrist, rightIndex, rightPinky, shoulderWidth) && !rightWaterSign;
-    final leftOneFinger = _isOneFinger(leftWrist, leftIndex, leftPinky, leftThumb, shoulderWidth);
-    final rightOneFinger = _isOneFinger(rightWrist, rightIndex, rightPinky, rightThumb, shoulderWidth);
+    final leftTwoFinger = _isTwoFinger(leftWrist, leftIndex, leftPinky, leftThumb, shoulderWidth);
+    final rightTwoFinger = _isTwoFinger(rightWrist, rightIndex, rightPinky, rightThumb, shoulderWidth);
+
+    bool isArmsCrossed = false;
+    if (leftWrist != null && rightWrist != null) {
+      final leftOnRightShoulder = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y) < shoulderWidth * 0.45;
+      final rightOnLeftShoulder = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y) < shoulderWidth * 0.45;
+      final wristsNearShoulderLevel = (leftWrist.y - rightShoulder.y).abs() < shoulderWidth * 0.40 &&
+                                      (rightWrist.y - leftShoulder.y).abs() < shoulderWidth * 0.40;
+      if (leftOnRightShoulder && rightOnLeftShoulder && wristsNearShoulderLevel) {
+        isArmsCrossed = true;
+      }
+    }
 
     // -------------------------------------------------------------
     // 1. EMERGENCY HELP: 3 OPEN & CLOSE FIST CYCLES (🖐 -> ✊ -> 🖐 x3)
     // -------------------------------------------------------------
-    if (!_isCoolingDown(DetectedGesture.emergencyHelpWave, now)) {
+    if (!_isCoolingDown(DetectedGesture.emergencyHelpWave, now) && _chestPainStage == "IDLE") {
       final leftHandAboveHead = leftWrist != null && leftWrist.y < leftShoulder.y - (shoulderWidth * 0.15);
       final rightHandAboveHead = rightWrist != null && rightWrist.y < rightShoulder.y - (shoulderWidth * 0.15);
 
@@ -231,160 +246,204 @@ class GestureDetectionLogic {
     }
 
     // -------------------------------------------------------------
-    // 2. CHEST PAIN DISTRESS (Both Hands on Chest 7s + 3 Close-Open Fist Cycles)
+    // 2. CHEST PAIN DISTRESS: 2-STAGE CLINICAL VERIFICATION PROTOCOL
+    //    Step 1: BOTH HANDS placed on Chest for 3.0 seconds
+    //    Step 2: Raise 1 HAND and CLENCH FIST 3 times (3 baar muththi band)
     // -------------------------------------------------------------
-    if (!_isCoolingDown(DetectedGesture.chestPainDistress, now)) {
-      // Both hands on chest (within 0.50 of shoulder width from chest center)
-      final leftOnChest = leftWrist != null && _distance(leftWrist.x, leftWrist.y, chestX, chestY) < shoulderWidth * 0.50;
-      final rightOnChest = rightWrist != null && _distance(rightWrist.x, rightWrist.y, chestX, chestY) < shoulderWidth * 0.50;
-      final bothHandsOnChest = leftOnChest && rightOnChest;
+    if (!_isCoolingDown(DetectedGesture.chestPainDistress, now) && !isArmsCrossed) {
+      final chestDistThresh = shoulderWidth * 0.45;
+      final leftOnChest = leftWrist != null && _distance(leftWrist.x, leftWrist.y, chestX, chestY) < chestDistThresh;
+      final rightOnChest = rightWrist != null && _distance(rightWrist.x, rightWrist.y, chestX, chestY) < chestDistThresh;
+      final bothOnChest = leftOnChest && rightOnChest;
 
-      // In fist-pumping phase, at least one hand clutching or near chest (< 0.65 shoulder width)
-      final leftNearChest = leftWrist != null && _distance(leftWrist.x, leftWrist.y, chestX, chestY) < shoulderWidth * 0.65;
-      final rightNearChest = rightWrist != null && _distance(rightWrist.x, rightWrist.y, chestX, chestY) < shoulderWidth * 0.65;
-      final handsNearChest = leftNearChest || rightNearChest;
-
-      if (handsNearChest) {
-        _chestPainLastHandsNear = now;
-      }
-
-      // If hands have been away from chest for more than 2.0s, reset
-      if (_chestPainLastHandsNear != null && now.difference(_chestPainLastHandsNear!).inMilliseconds > 2000) {
-        _chestPainPhase = "IDLE";
-        _chestPainHoldStart = null;
-        _chestPainCycles = 0;
-        _chestPainPumpsStartTime = null;
-      }
-
-      // Phase 1: Hold Both Hands on Chest for 7.0 seconds
-      if (_chestPainPhase == "IDLE") {
-        if (bothHandsOnChest) {
-          _chestPainPhase = "HOLD_7S";
-          _chestPainHoldStart = now;
-          _chestPainCycles = 0;
-          _chestPainLastHandsNear = now;
+      // --- STAGE 1: Both Hands on Chest (3.0s Hold) ---
+      if (_chestPainStage == "IDLE") {
+        if (bothOnChest) {
+          _chestPainStage = "HOLD_BOTH_HANDS";
+          _chestBothHandsStart = now;
+          _chestBothHandsSeen = now;
         }
       }
 
-      if (_chestPainPhase == "HOLD_7S") {
-        if (bothHandsOnChest) {
-          final elapsed = now.difference(_chestPainHoldStart ?? now).inMilliseconds;
-          if (elapsed < chestHoldDurationMs) {
+      if (_chestPainStage == "HOLD_BOTH_HANDS") {
+        if (bothOnChest) {
+          _chestBothHandsSeen = now;
+          final elapsed = now.difference(_chestBothHandsStart ?? now).inMilliseconds;
+          if (elapsed < chestBothHandsHoldMs) {
             final elapsedSec = (elapsed / 1000.0).toStringAsFixed(1);
-            final progress = (elapsed / chestHoldDurationMs).clamp(0.0, 1.0) * 0.50;
+            final reqSec = (chestBothHandsHoldMs / 1000.0).toStringAsFixed(1);
+            final progress = (elapsed / chestBothHandsHoldMs * 0.50).clamp(0.0, 0.50);
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '⚠️ CHEST PAIN: Hold Both Hands ($elapsedSec s / 7.0s)',
+              displayTitle: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
               holdProgress: progress,
-              holdFeedbackText: 'HOLD ($elapsedSec s / 7.0s): ⚠️ HOLD BOTH HANDS ON CHEST',
+              holdFeedbackText: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
               holdColor: Colors.deepOrange,
             );
           } else {
-            // 7.0s completed! Transition to Phase 2: Close & Open fist 3 times
-            _chestPainPhase = "WAIT_CLOSE";
-            _chestPainPumpsStartTime = now;
-            _chestPainPhaseTime = now;
-            _chestPainCycles = 0;
+            // Stage 1 Complete! Advance to Stage 2: Raise Hand & Clench Fist 3 Times
+            _chestPainStage = "WAIT_RAISED_FIST";
+            _chestStep2Deadline = now.add(const Duration(milliseconds: chestStep2TimeoutMs));
+            _chestFistCycles = 0;
+            _chestFistPhase = "WAIT_FIST";
+            _chestFistPhaseTime = now;
             return const GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
-              displayTitle: '⚠️ CHEST PAIN: Close & Open Fist 3x (0/3)',
+              displayTitle: '✊ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist (0/3)',
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
-              holdProgress: 0.52,
-              holdFeedbackText: '✊ CHEST PAIN: CLOSE & OPEN FIST 3 TIMES',
-              holdColor: Colors.red,
+              holdProgress: 0.50,
+              holdFeedbackText: '✊ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist 3 Times',
+              holdColor: Colors.deepOrange,
             );
           }
         } else {
-          // Released both hands before 7s
-          _chestPainPhase = "IDLE";
-          _chestPainHoldStart = null;
+          // Grace window (750ms) for brief involuntary hand adjustments
+          if (_chestBothHandsSeen == null || now.difference(_chestBothHandsSeen!).inMilliseconds > 750) {
+            _chestPainStage = "IDLE";
+            _chestBothHandsStart = null;
+            _chestBothHandsSeen = null;
+          } else {
+            final elapsed = now.difference(_chestBothHandsStart ?? now).inMilliseconds;
+            final elapsedSec = (elapsed / 1000.0).toStringAsFixed(1);
+            final reqSec = (chestBothHandsHoldMs / 1000.0).toStringAsFixed(1);
+            final progress = (elapsed / chestBothHandsHoldMs * 0.50).clamp(0.0, 0.50);
+            return GestureResult(
+              gesture: DetectedGesture.chestPainDistress,
+              eventType: 'chest_pain_distress',
+              displayTitle: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              alertMessage: '',
+              isConfirmed: false,
+              isHolding: true,
+              holdProgress: progress,
+              holdFeedbackText: '⚠️ CHEST PAIN (Step 1/2): Hold Both Hands on Chest ($elapsedSec s / ${reqSec}s)',
+              holdColor: Colors.deepOrange,
+            );
+          }
         }
-      } else if (_chestPainPhase == "WAIT_CLOSE" || _chestPainPhase == "WAIT_OPEN") {
-        // Overall timeout of 12 seconds for the 3 fist cycles
-        if (_chestPainPumpsStartTime != null && now.difference(_chestPainPumpsStartTime!).inMilliseconds > 12000) {
-          _chestPainPhase = "IDLE";
-          _chestPainHoldStart = null;
-          _chestPainCycles = 0;
-          _chestPainPumpsStartTime = null;
+      } else if (_chestPainStage == "WAIT_RAISED_FIST") {
+        // --- STAGE 2: Raise Hand & Clench Fist 3 Times (3 baar muththi band) ---
+        if (_chestStep2Deadline != null && now.isAfter(_chestStep2Deadline!)) {
+          // Timeout reached without completing 3 clenches -> Reset safely to IDLE
+          _chestPainStage = "IDLE";
+          _chestBothHandsStart = null;
+          _chestBothHandsSeen = null;
+          _chestStep2Deadline = null;
+          _chestFistCycles = 0;
+          _chestFistPhase = "WAIT_FIST";
         } else {
-          final isFist = leftFist || rightFist;
-          final isOpen = leftOpenPalm || rightOpenPalm;
-          final canShift = _chestPainPhaseTime == null || now.difference(_chestPainPhaseTime!).inMilliseconds >= 120;
+          final leftHandUp = leftWrist != null &&
+              (leftWrist.y < midShoulderY - (shoulderWidth * 0.05) ||
+                  (leftElbow != null && leftWrist.y < leftElbow.y - 25 && leftWrist.y < midShoulderY + 20));
+          final rightHandUp = rightWrist != null &&
+              (rightWrist.y < midShoulderY - (shoulderWidth * 0.05) ||
+                  (rightElbow != null && rightWrist.y < rightElbow.y - 25 && rightWrist.y < midShoulderY + 20));
 
-          if (_chestPainPhase == "WAIT_CLOSE") {
-            if (isFist && canShift) {
-              _chestPainPhase = "WAIT_OPEN";
-              _chestPainPhaseTime = now;
-            }
-          } else if (_chestPainPhase == "WAIT_OPEN") {
-            if (isOpen && canShift) {
-              _chestPainCycles++;
-              _chestPainPhaseTime = now;
-              if (_chestPainCycles >= 3) {
-                // CONFIRMED TRIGGER!
-                _chestPainPhase = "IDLE";
-                _chestPainHoldStart = null;
-                _chestPainCycles = 0;
-                _chestPainPumpsStartTime = null;
-                _chestPainPhaseTime = null;
-                _lastTriggered[DetectedGesture.chestPainDistress] = now;
-                return const GestureResult(
-                  gesture: DetectedGesture.chestPainDistress,
-                  eventType: 'chest_pain_distress',
-                  displayTitle: '⚠️ CHEST PAIN DISTRESS DETECTED',
-                  alertMessage: 'Patient held both hands on chest for 7s followed by 3 fist close-open cycles (Acute cardiac/chest distress).',
-                  isConfirmed: true,
-                  holdProgress: 1.0,
-                );
-              } else {
-                _chestPainPhase = "WAIT_CLOSE";
+          if (rightHandUp || leftHandUp) {
+            final isFist = rightHandUp ? rightFist : leftFist;
+            final isOpen = rightHandUp ? rightOpenPalm : leftOpenPalm;
+            final canShift = (_chestFistPhaseTime == null) ||
+                (now.difference(_chestFistPhaseTime!).inMilliseconds >= 280);
+
+            if (_chestFistPhase == "WAIT_FIST") {
+              if (isFist && canShift) {
+                _chestFistCycles++;
+                _chestFistPhaseTime = now;
+
+                if (_chestFistCycles >= 3) {
+                  // 3 Fist Clenches Complete! Confirm CHEST PAIN DISTRESS!
+                  _chestPainStage = "IDLE";
+                  _chestBothHandsStart = null;
+                  _chestBothHandsSeen = null;
+                  _chestStep2Deadline = null;
+                  _chestFistCycles = 0;
+                  _chestFistPhase = "WAIT_FIST";
+                  _lastTriggered[DetectedGesture.chestPainDistress] = now;
+                  return const GestureResult(
+                    gesture: DetectedGesture.chestPainDistress,
+                    eventType: 'chest_pain_distress',
+                    displayTitle: '⚠️ CHEST PAIN DISTRESS DETECTED',
+                    alertMessage: 'Patient confirmed acute chest pain: Both hands on chest (3s) + 3 raised hand fist clenches.',
+                    isConfirmed: true,
+                    holdProgress: 1.0,
+                  );
+                } else {
+                  _chestFistPhase = "WAIT_OPEN";
+                }
+              }
+            } else if (_chestFistPhase == "WAIT_OPEN") {
+              if (isOpen && canShift) {
+                _chestFistPhase = "WAIT_FIST";
+                _chestFistPhaseTime = now;
               }
             }
+
+            final titleMsg = _chestFistPhase == "WAIT_FIST"
+                ? "✊ CHEST PAIN (Step 2/2): CLENCH FIST ($_chestFistCycles/3)"
+                : "🖐 CHEST PAIN (Step 2/2): OPEN HAND ($_chestFistCycles/3)";
+            final cycleProg = (0.50 + (_chestFistCycles / 3.0) * 0.50).clamp(0.50, 1.0);
+
+            return GestureResult(
+              gesture: DetectedGesture.chestPainDistress,
+              eventType: 'chest_pain_distress',
+              displayTitle: titleMsg,
+              alertMessage: '',
+              isConfirmed: false,
+              isHolding: true,
+              holdProgress: cycleProg,
+              holdFeedbackText: titleMsg,
+              holdColor: Colors.deepOrange,
+            );
+          } else {
+            // Hand not raised yet during Stage 2 - show countdown prompt
+            final remainingMs = _chestStep2Deadline!.difference(now).inMilliseconds;
+            final remainingSec = (remainingMs / 1000.0).clamp(0.0, 8.0).toStringAsFixed(1);
+            return GestureResult(
+              gesture: DetectedGesture.chestPainDistress,
+              eventType: 'chest_pain_distress',
+              displayTitle: '⚠️ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist (${remainingSec}s)',
+              alertMessage: '',
+              isConfirmed: false,
+              isHolding: true,
+              holdProgress: 0.50,
+              holdFeedbackText: '⚠️ CHEST PAIN (Step 2/2): Raise Hand & Clench Fist 3 Times (${remainingSec}s left)',
+              holdColor: Colors.deepOrange,
+            );
           }
-
-          final cycleProgress = 0.50 + ((_chestPainCycles * 2 + (_chestPainPhase == "WAIT_OPEN" ? 1 : 0)) / 6.0) * 0.50;
-          final titleMsg = _chestPainPhase == "WAIT_CLOSE"
-              ? "✊ CLOSE FIST ($_chestPainCycles/3)"
-              : "🖐 OPEN FIST (${_chestPainCycles + 1}/3)";
-
-          return GestureResult(
-            gesture: DetectedGesture.chestPainDistress,
-            eventType: 'chest_pain_distress',
-            displayTitle: '⚠️ CHEST PAIN: $titleMsg',
-            alertMessage: '',
-            isConfirmed: false,
-            isHolding: true,
-            holdProgress: cycleProgress.clamp(0.50, 0.98),
-            holdFeedbackText: '⚠️ CHEST PAIN: $titleMsg',
-            holdColor: Colors.red,
-          );
         }
       }
     } else {
-      _chestPainPhase = "IDLE";
-      _chestPainHoldStart = null;
-      _chestPainCycles = 0;
-      _chestPainPumpsStartTime = null;
+      if (_chestPainStage != "IDLE") {
+        _chestPainStage = "IDLE";
+        _chestBothHandsStart = null;
+        _chestBothHandsSeen = null;
+        _chestStep2Deadline = null;
+        _chestFistCycles = 0;
+        _chestFistPhase = "WAIT_FIST";
+      }
     }
 
+
     // -------------------------------------------------------------
-    // 3. WATER REQUEST (ASL 'W' Sign: 3 Fingers Up, Thumb & Pinky Joined) - 5s Hold
+    // 3. WATER REQUEST (ASL 'W' Sign: 3 Fingers Up, Thumb & Pinky Joined) - 6s Hold
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.waterRequest, now)) {
-      final rightWater = rightWaterSign && rightWrist != null && rightWrist.y < midHipY;
-      final leftWater = leftWaterSign && leftWrist != null && leftWrist.y < midHipY;
+      if (_emergencyPhase != "IDLE" || _chestPainStage != "IDLE" || isArmsCrossed) {
+        _waterGestureStart = null;
+      } else {
+        final rightWater = rightWaterSign && rightWrist != null && rightWrist.y < midHipY;
+        final leftWater = leftWaterSign && leftWrist != null && leftWrist.y < midHipY;
 
-      if (rightWater || leftWater) {
-        _waterGestureStart ??= now;
-        final elapsed = now.difference(_waterGestureStart!).inMilliseconds;
-        final progress = (elapsed / waterHoldDurationMs).clamp(0.0, 1.0);
+        if (rightWater || leftWater) {
+          _waterGestureStart ??= now;
+          final elapsed = now.difference(_waterGestureStart!).inMilliseconds;
+          final progress = (elapsed / waterHoldDurationMs).clamp(0.0, 1.0);
 
         if (elapsed >= waterHoldDurationMs) {
           _waterGestureStart = null;
@@ -393,7 +452,7 @@ class GestureDetectionLogic {
             gesture: DetectedGesture.waterRequest,
             eventType: 'water_request',
             displayTitle: '💧 WATER REQUESTED (ASL Sign)',
-            alertMessage: 'Patient showed 3 fingers with thumb and pinky joined (ASL Water Sign) for 5 seconds.',
+            alertMessage: 'Patient showed 3 fingers with thumb and pinky joined (ASL Water Sign) for 6 seconds.',
             isConfirmed: true,
             holdProgress: 1.0,
           );
@@ -402,12 +461,12 @@ class GestureDetectionLogic {
           return GestureResult(
             gesture: DetectedGesture.waterRequest,
             eventType: 'water_request',
-            displayTitle: '💧 WATER SIGN (Hold 5s: $elapsedSec s / 5.0s)',
+            displayTitle: '💧 WATER SIGN (Hold 6s: $elapsedSec s / 6.0s)',
             alertMessage: '',
             isConfirmed: false,
             isHolding: true,
             holdProgress: progress,
-            holdFeedbackText: 'HOLD ($elapsedSec s / 5.0s): 💧 WATER REQUEST (ASL Sign)',
+            holdFeedbackText: 'HOLD ($elapsedSec s / 6.0s): 💧 WATER REQUEST (ASL Sign)',
             holdColor: Colors.blue,
           );
         }
@@ -415,21 +474,22 @@ class GestureDetectionLogic {
         _waterGestureStart = null;
       }
     }
+  }
 
     // -------------------------------------------------------------
-    // 4. WASHROOM / TOILET REQUEST (☝️ 1 Finger Only OR Pelvic Sign) - Priority: AMBER
+    // 4. WASHROOM / TOILET REQUEST (✌️ 2 Fingers Only OR Pelvic Sign) - Priority: AMBER
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.washroomRequest, now)) {
-      // 1-Finger Raised Sign (Index finger UP, pinky curled down)
-      bool oneFingerRaised = false;
+      // 2-Fingers Raised Sign (✌️ Index + Middle UP, pinky curled down)
+      bool twoFingersRaised = false;
       if (rightWrist != null && rightElbow != null && rightWrist.y < rightShoulder.y && rightWrist.y < rightElbow.y) {
-        if (rightOneFinger && !rightOpenPalm) {
-          oneFingerRaised = true;
+        if (rightTwoFinger && !rightOpenPalm) {
+          twoFingersRaised = true;
         }
       }
       if (leftWrist != null && leftElbow != null && leftWrist.y < leftShoulder.y && leftWrist.y < leftElbow.y) {
-        if (leftOneFinger && !leftOpenPalm) {
-          oneFingerRaised = true;
+        if (leftTwoFinger && !leftOpenPalm) {
+          twoFingersRaised = true;
         }
       }
 
@@ -447,13 +507,13 @@ class GestureDetectionLogic {
       // CRITICAL GUARD: If ANY raised hand is an open palm (🖐), fist (✊), water sign, or active emergency/chest/blanket phase, STRICTLY CANCEL washroom!
       if ((rightWrist != null && rightWrist.y < rightShoulder.y && (rightOpenPalm || rightFist || rightWaterSign)) ||
           (leftWrist != null && leftWrist.y < leftShoulder.y && (leftOpenPalm || leftFist || leftWaterSign)) ||
-          (_emergencyPhase != "IDLE" || _chestPainPhase != "IDLE" || _blanketGestureStart != null)) {
-        oneFingerRaised = false;
+          (_emergencyPhase != "IDLE" || _chestPainStage != "IDLE" || _blanketGestureStart != null)) {
+        twoFingersRaised = false;
         handOnAbdomen = false;
         _washroomGestureStart = null;
       }
 
-      if (oneFingerRaised || handOnAbdomen) {
+      if (twoFingersRaised || handOnAbdomen) {
         _washroomGestureStart ??= now;
         final elapsed = now.difference(_washroomGestureStart!).inMilliseconds;
         final progress = (elapsed / holdDurationMs).clamp(0.0, 1.0);
@@ -461,18 +521,18 @@ class GestureDetectionLogic {
         if (elapsed >= holdDurationMs) {
           _washroomGestureStart = null;
           _lastTriggered[DetectedGesture.washroomRequest] = now;
-          final desc = oneFingerRaised ? '1-finger signal' : 'pelvic sign';
+          final desc = twoFingersRaised ? '2-finger sign' : 'pelvic sign';
           return GestureResult(
             gesture: DetectedGesture.washroomRequest,
             eventType: 'washroom_request',
             displayTitle: '🚻 WASHROOM ASSISTANCE REQUESTED',
-            alertMessage: 'Patient needs toilet / washroom assistance ($desc). Routine care needed.',
+            alertMessage: 'Patient showed $desc for 6 seconds. Toilet / washroom assistance needed.',
             isConfirmed: true,
             holdProgress: 1.0,
           );
         } else {
           final elapsedSec = (elapsed / 1000.0).toStringAsFixed(1);
-          final desc = oneFingerRaised ? '☝️ 1 FINGER' : 'PELVIC HAND';
+          final desc = twoFingersRaised ? '✌️ 2 FINGERS' : 'PELVIC HAND';
           return GestureResult(
             gesture: DetectedGesture.washroomRequest,
             eventType: 'washroom_request',
@@ -481,7 +541,7 @@ class GestureDetectionLogic {
             isConfirmed: false,
             isHolding: true,
             holdProgress: progress,
-            holdFeedbackText: 'HOLD ($elapsedSec s / 3.0s): 🚻 WASHROOM REQUEST ($desc)',
+            holdFeedbackText: 'HOLD ($elapsedSec s / 6.0s): 🚻 WASHROOM REQUEST ($desc)',
             holdColor: Colors.amber.shade800,
           );
         }
@@ -491,21 +551,10 @@ class GestureDetectionLogic {
     }
 
     // -------------------------------------------------------------
-    // 5. BLANKET / COLD (Crossed Hands on Shoulders) - 7s Hold - Priority: TEAL
+    // 5. BLANKET / COLD (Crossed Hands on Shoulders) - 6s Hold - Priority: TEAL
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.blanketRequest, now)) {
-      bool armsCrossedOnShoulders = false;
-      if (leftWrist != null && rightWrist != null) {
-        final leftOnRightShoulder = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y) < shoulderWidth * 0.45;
-        final rightOnLeftShoulder = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y) < shoulderWidth * 0.45;
-        final wristsNearShoulderLevel = (leftWrist.y - rightShoulder.y).abs() < shoulderWidth * 0.40 &&
-                                        (rightWrist.y - leftShoulder.y).abs() < shoulderWidth * 0.40;
-        if (leftOnRightShoulder && rightOnLeftShoulder && wristsNearShoulderLevel) {
-          armsCrossedOnShoulders = true;
-        }
-      }
-
-      if (armsCrossedOnShoulders) {
+      if (isArmsCrossed) {
         _blanketGestureStart ??= now;
         final elapsed = now.difference(_blanketGestureStart!).inMilliseconds;
         final progress = (elapsed / blanketHoldDurationMs).clamp(0.0, 1.0);
@@ -517,7 +566,7 @@ class GestureDetectionLogic {
             gesture: DetectedGesture.blanketRequest,
             eventType: 'blanket_request',
             displayTitle: '🛌 BLANKET / COLD ASSISTANCE',
-            alertMessage: 'Patient crossed arms with hands on shoulders for 7 seconds (feels cold, blanket requested).',
+            alertMessage: 'Patient crossed arms with hands on shoulders for 6 seconds (feels cold, blanket requested).',
             isConfirmed: true,
             holdProgress: 1.0,
           );
@@ -526,12 +575,12 @@ class GestureDetectionLogic {
           return GestureResult(
             gesture: DetectedGesture.blanketRequest,
             eventType: 'blanket_request',
-            displayTitle: '🛌 BLANKET / COLD (Hold 7s: $elapsedSec s / 7.0s)',
+            displayTitle: '🛌 BLANKET / COLD (Hold 6s: $elapsedSec s / 6.0s)',
             alertMessage: '',
             isConfirmed: false,
             isHolding: true,
             holdProgress: progress,
-            holdFeedbackText: 'HOLD ($elapsedSec s / 7.0s): 🛌 HANDS CROSSED ON SHOULDERS',
+            holdFeedbackText: 'HOLD ($elapsedSec s / 6.0s): 🛌 HANDS CROSSED ON SHOULDERS',
             holdColor: Colors.teal,
           );
         }
@@ -547,12 +596,13 @@ class GestureDetectionLogic {
     _waterGestureStart = null;
     _washroomGestureStart = null;
     _blanketGestureStart = null;
-    _chestPainHoldStart = null;
-    _chestPainPhase = "IDLE";
-    _chestPainCycles = 0;
-    _chestPainPhaseTime = null;
-    _chestPainPumpsStartTime = null;
-    _chestPainLastHandsNear = null;
+    _chestPainStage = "IDLE";
+    _chestBothHandsStart = null;
+    _chestBothHandsSeen = null;
+    _chestStep2Deadline = null;
+    _chestFistCycles = 0;
+    _chestFistPhase = "WAIT_FIST";
+    _chestFistPhaseTime = null;
     _emergencyCycles = 0;
     _emergencyPhase = "IDLE";
     _emergencyPhaseTime = null;
@@ -620,7 +670,7 @@ class GestureDetectionLogic {
     return true;
   }
 
-  bool _isOneFinger(
+  bool _isTwoFinger(
     PoseLandmark? wrist,
     PoseLandmark? index,
     PoseLandmark? pinky,
@@ -629,10 +679,10 @@ class GestureDetectionLogic {
   ) {
     if (wrist == null || index == null) return false;
     final idxDist = _distance(index.x, index.y, wrist.x, wrist.y);
-    final idxUp = index.y < wrist.y - (shoulderWidth * 0.12);
+    final idxUp = index.y < wrist.y - (shoulderWidth * 0.10);
     if (!idxUp) return false;
 
-    // If thumb and pinky are touching, it is ASL water sign, not 1-finger!
+    // If thumb and pinky are touching, it is ASL water sign, not 2-finger!
     if (thumb != null && pinky != null) {
       final thumbPinkyDist = _distance(thumb.x, thumb.y, pinky.x, pinky.y);
       if (thumbPinkyDist < shoulderWidth * 0.14) {
@@ -640,24 +690,24 @@ class GestureDetectionLogic {
       }
     }
 
-    // To confirm 1-finger (☝️), pinky MUST be visible and folded/curled near wrist
+    // To confirm 2-finger (✌️), pinky MUST be visible and folded/curled near wrist
     if (pinky != null) {
       final pinkyDist = _distance(pinky.x, pinky.y, wrist.x, wrist.y);
       final pinkyUp = pinky.y < wrist.y - (shoulderWidth * 0.08);
       final span = _distance(index.x, index.y, pinky.x, pinky.y);
 
-      // If pinky is clearly up and wide span, this is open hand, NOT one finger
+      // If pinky is clearly up and wide span, this is open hand, NOT two finger
       if (pinkyUp && span > (shoulderWidth * 0.15)) {
         return false;
       }
 
-      // One finger: index is up, pinky is curled down
+      // Two fingers: index is up, pinky is curled down
       if (!pinkyUp || pinkyDist < idxDist * 0.65 || span < (shoulderWidth * 0.12)) {
         return true;
       }
     }
 
-    // If pinky is not detected, never assume one finger!
+    // If pinky is not detected, never assume two finger!
     return false;
   }
 
