@@ -19,14 +19,19 @@ import 'services/activity_classifier.dart';
 import 'services/bed_exit_detector.dart';
 import 'models/patient.dart';
 
-enum CameraMode { viewBackend, streamPhone }
+enum CameraMode { liveView, streamPhone }
 
 class CameraScreen extends StatefulWidget {
   final List<CameraDescription> cameras; // Kept for signature compatibility
   final Patient patient;
+  final CameraMode initialMode;
 
-  const CameraScreen({Key? key, required this.cameras, required this.patient})
-      : super(key: key);
+  const CameraScreen({
+    Key? key,
+    required this.cameras,
+    required this.patient,
+    this.initialMode = CameraMode.liveView,
+  }) : super(key: key);
   @override
   State<CameraScreen> createState() => _CameraScreenState();
 }
@@ -55,7 +60,7 @@ class _CameraScreenState extends State<CameraScreen> {
   DateTime? _statusEndTime;
 
   // ---- Multi-Camera & Flip Mode ----
-  CameraMode _cameraMode = CameraMode.viewBackend;
+  late CameraMode _cameraMode;
   CameraController? _phoneCameraController;
   bool _isStreamingPhone = false;
   final String _phoneCameraId = 'mobile_1';
@@ -120,6 +125,7 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   void initState() {
     super.initState();
+    _cameraMode = widget.initialMode;
     _loadDeviceModel();
     // Allow rotation so live view can be viewed horizontally in landscape
     SystemChrome.setPreferredOrientations([
@@ -140,7 +146,11 @@ class _CameraScreenState extends State<CameraScreen> {
     }
     _baselineService.startCalibration();
     _updateStatusUI();
-    _startHeartbeat();
+    // In liveView mode: NO heartbeats, NO device registration.
+    // The phone acts as a passive viewer — zero upload, zero battery drain.
+    if (_cameraMode == CameraMode.streamPhone) {
+      _startHeartbeat();
+    }
     _connectWebSocket();
   }
 
@@ -210,16 +220,26 @@ class _CameraScreenState extends State<CameraScreen> {
     try {
       _channel = WebSocketChannel.connect(Uri.parse('ws://$_serverIp:8765'));
 
-      // Identify device to backend WebSocket immediately
-      _channel!.sink.add(jsonEncode({
-        'type': 'device_identify',
-        'device_id': _phoneCameraId,
-        'name': _deviceDisplayName,
-        'model': _deviceModel,
-      }));
-
-      // In phone camera mode, subscribe to 'none' so no video loopback floods the phone
-      _sendWsSubscribe(_cameraMode == CameraMode.streamPhone ? 'none' : 'laptop_0');
+      // Identify to backend: viewer mode sends 'viewer' type, stream mode sends 'device'
+      if (_cameraMode == CameraMode.liveView) {
+        _channel!.sink.add(jsonEncode({
+          'type': 'viewer_identify',
+          'role': 'viewer',
+          'name': _deviceDisplayName,
+          'model': _deviceModel,
+        }));
+        // Passive viewer: subscribe to default camera stream
+        _sendWsSubscribe('laptop_0');
+      } else {
+        _channel!.sink.add(jsonEncode({
+          'type': 'device_identify',
+          'device_id': _phoneCameraId,
+          'name': _deviceDisplayName,
+          'model': _deviceModel,
+        }));
+        // In phone camera mode, subscribe to 'none' so no video loopback floods the phone
+        _sendWsSubscribe(_cameraMode == CameraMode.streamPhone ? 'none' : 'laptop_0');
+      }
 
       _channel!.stream.listen((message) {
         if (!mounted || _isDisposed) return;
@@ -242,21 +262,26 @@ class _CameraScreenState extends State<CameraScreen> {
           }
 
           // Remote Flip Camera command (triggered from Dashboard)
+          // In liveView mode, ignore remote camera control commands — viewer only watches.
           if (event == 'flip_camera' || data['command'] == 'flip_camera') {
             debugPrint("[CameraSync] Received remote flip_camera command from Dashboard!");
             if (_cameraMode == CameraMode.streamPhone) {
               _flipCamera();
-            } else {
+            } else if (_cameraMode != CameraMode.liveView) {
               _startPhoneCamera();
             }
             return;
           }
 
           if (event == 'camera_switched' || event == 'initial_state') {
+            // In liveView mode, just update which camera feed to subscribe to
             final targetCam = (data['camera_id'] ?? data['active_camera_id']) as String?;
             if (targetCam != null) {
               debugPrint("[CameraSync] Syncing camera state: $targetCam");
-              if (targetCam.startsWith('mobile') && _cameraMode != CameraMode.streamPhone) {
+              if (_cameraMode == CameraMode.liveView) {
+                // Viewer: switch subscription to watch the active camera
+                _sendWsSubscribe(targetCam);
+              } else if (targetCam.startsWith('mobile') && _cameraMode != CameraMode.streamPhone) {
                 _startPhoneCamera();
               } else if (!targetCam.startsWith('mobile') && _cameraMode == CameraMode.streamPhone) {
                 _stopPhoneCamera();
@@ -490,9 +515,19 @@ class _CameraScreenState extends State<CameraScreen> {
 
     setState(() {
       _cameraMode = CameraMode.streamPhone;
-      _currentStatusMessage = 'Starting phone camera...';
+      _currentStatusMessage = 'Starting phone camera (Stream Mode)...';
       _currentStatusColor = Colors.orange.withValues(alpha: 0.8);
     });
+
+    _startHeartbeat();
+    try {
+      _channel?.sink.add(jsonEncode({
+        'type': 'device_identify',
+        'device_id': _phoneCameraId,
+        'name': _deviceDisplayName,
+        'model': _deviceModel,
+      }));
+    } catch (_) {}
 
     // Initialize with currently selected camera
     if (_selectedCameraIndex >= _availableCameras.length) {
@@ -676,7 +711,7 @@ class _CameraScreenState extends State<CameraScreen> {
             setState(() {
               _currentStatusMessage = 'Camera init failed: $e3';
               _currentStatusColor = Colors.red;
-              _cameraMode = CameraMode.viewBackend;
+              _cameraMode = CameraMode.liveView;
             });
           }
           return;
@@ -810,6 +845,9 @@ class _CameraScreenState extends State<CameraScreen> {
     _isFramePending = false;
     _inFlightFrames = 0;
 
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+
     try {
       _phoneCameraController?.stopImageStream();
     } catch (_) {}
@@ -819,11 +857,20 @@ class _CameraScreenState extends State<CameraScreen> {
     _phoneCameraController = null;
 
     setState(() {
-      _cameraMode = CameraMode.viewBackend;
-      _currentStatusMessage = 'Switched back to backend view';
-      _currentStatusColor = Colors.green.withValues(alpha: 0.8);
+      _cameraMode = CameraMode.liveView;
+      _currentStatusMessage = '👁️ Live View (Monitor Mode)';
+      _currentStatusColor = Colors.indigo.withValues(alpha: 0.8);
       _currentFrame = null;
     });
+
+    try {
+      _channel?.sink.add(jsonEncode({
+        'type': 'viewer_identify',
+        'role': 'viewer',
+        'name': _deviceDisplayName,
+        'model': _deviceModel,
+      }));
+    } catch (_) {}
 
     // Notify backend + dashboard about switch back to laptop
     _notifyCameraSwitch('laptop_0');
@@ -900,18 +947,18 @@ class _CameraScreenState extends State<CameraScreen> {
               tooltip: 'Flip Camera (Front/Back)',
               onPressed: _flipCamera,
             ),
-          // Camera Mode Toggle
+          // Camera Mode Toggle (Live View Monitor <-> Bed Cam Stream)
           IconButton(
             icon: Icon(
-              _cameraMode == CameraMode.viewBackend 
-                  ? Icons.phone_android 
-                  : Icons.desktop_windows,
+              _cameraMode == CameraMode.liveView 
+                  ? Icons.videocam_outlined 
+                  : Icons.visibility_outlined,
             ),
-            tooltip: _cameraMode == CameraMode.viewBackend
-                ? 'Switch to Phone Camera'
-                : 'Switch to Backend View',
+            tooltip: _cameraMode == CameraMode.liveView
+                ? 'Switch to Stream Mode (Bed Camera)'
+                : 'Switch to Live View (Monitor Only)',
             onPressed: () {
-              if (_cameraMode == CameraMode.viewBackend) {
+              if (_cameraMode == CameraMode.liveView) {
                 _startPhoneCamera();
               } else {
                 _stopPhoneCamera();
@@ -990,7 +1037,7 @@ class _CameraScreenState extends State<CameraScreen> {
               )
             else
               const Center(child: CircularProgressIndicator()),
-          ] else if (_cameraMode == CameraMode.viewBackend) ...[
+          ] else if (_cameraMode == CameraMode.liveView) ...[
             // Backend camera feed (laptop webcam / CCTV / mobile with MediaPipe skeleton)
             if (_currentFrame != null)
               Container(
@@ -1051,7 +1098,7 @@ class _CameraScreenState extends State<CameraScreen> {
               decoration: BoxDecoration(
                 color: _cameraMode == CameraMode.streamPhone
                     ? Colors.teal.withValues(alpha: 0.9)
-                    : Colors.blueGrey.withValues(alpha: 0.9),
+                    : Colors.indigo.withValues(alpha: 0.9),
                 borderRadius: BorderRadius.circular(20),
               ),
               child: Row(
@@ -1059,16 +1106,16 @@ class _CameraScreenState extends State<CameraScreen> {
                 children: [
                   Icon(
                     _cameraMode == CameraMode.streamPhone
-                        ? Icons.phone_android
-                        : Icons.desktop_windows,
+                        ? Icons.videocam
+                        : Icons.visibility,
                     color: Colors.white,
                     size: 18,
                   ),
                   const SizedBox(width: 6),
                   Text(
                     _cameraMode == CameraMode.streamPhone
-                        ? '📱 Phone (${_isFrontCamera ? "Front" : "Back"})'
-                        : '🖥️ Backend Camera',
+                        ? '🔴 Bed Stream (${_isFrontCamera ? "Front" : "Back"})'
+                        : '👁️ Live View (Monitor Only)',
                     style: const TextStyle(
                       color: Colors.white,
                       fontWeight: FontWeight.bold,
