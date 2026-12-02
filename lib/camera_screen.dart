@@ -17,6 +17,7 @@ import 'services/stillness_detector.dart';
 import 'services/restlessness_detector.dart';
 import 'services/activity_classifier.dart';
 import 'services/bed_exit_detector.dart';
+import 'services/server_config_service.dart';
 import 'models/patient.dart';
 
 enum CameraMode { liveView, streamPhone }
@@ -38,8 +39,12 @@ class CameraScreen extends StatefulWidget {
 
 class _CameraScreenState extends State<CameraScreen> {
   WebSocketChannel? _channel;
+  StreamSubscription? _wsSubscription;
+  int _wsEpoch = 0;
+  int _reconnectAttempts = 0;
+  final ServerConfigService _serverConfig = ServerConfigService.instance;
   Uint8List? _currentFrame;
-  String _serverIp = '100.97.64.92'; // Laptop Tailscale IP (Permanent & Global)
+  String _serverIp = ServerConfigService.instance.activeIp;
   Timer? _heartbeatTimer;
   Timer? _reconnectTimer;
   bool _isDisposed = false;
@@ -146,6 +151,33 @@ class _CameraScreenState extends State<CameraScreen> {
     }
     _baselineService.startCalibration();
     _updateStatusUI();
+    _initBackendConnection();
+  }
+
+  Future<void> _initBackendConnection() async {
+    final saved = await _serverConfig.loadSavedIp();
+    if (!mounted || _isDisposed) return;
+    if (saved != null && saved.isNotEmpty) {
+      setState(() {
+        _serverIp = saved;
+      });
+    }
+
+    if (mounted && !_isDisposed) {
+      setState(() {
+        _currentStatusMessage = 'Searching for PC Backend...';
+        _currentStatusColor = Colors.orange.withValues(alpha: 0.85);
+      });
+    }
+
+    final discovered = await _serverConfig.resolveReachableIp(preferredIp: _serverIp);
+    if (!mounted || _isDisposed) return;
+    if (discovered != null && discovered.isNotEmpty) {
+      setState(() {
+        _serverIp = discovered;
+      });
+    }
+
     // In liveView mode: NO heartbeats, NO device registration.
     // The phone acts as a passive viewer — zero upload, zero battery drain.
     if (_cameraMode == CameraMode.streamPhone) {
@@ -197,32 +229,61 @@ class _CameraScreenState extends State<CameraScreen> {
     }
   }
 
-  void _scheduleReconnect() {
+  void _scheduleReconnect({bool autoDiscover = false}) {
     if (_isDisposed || !mounted) return;
     if (_reconnectTimer != null && _reconnectTimer!.isActive) return;
 
-    _reconnectTimer = Timer(const Duration(seconds: 2), () {
+    _reconnectTimer = Timer(const Duration(seconds: 2), () async {
       if (_isDisposed || !mounted) return;
+      _reconnectAttempts++;
+      if (autoDiscover || _reconnectAttempts % 2 == 0) {
+        final discovered = await _serverConfig.resolveReachableIp(preferredIp: _serverIp);
+        if (!mounted || _isDisposed) return;
+        if (discovered != null && discovered.isNotEmpty && discovered != _serverIp) {
+          setState(() {
+            _serverIp = discovered;
+          });
+        }
+      }
       debugPrint("[WebSocket] Auto-reconnecting to backend ws://$_serverIp:8765...");
       _connectWebSocket();
     });
   }
 
-  void _connectWebSocket() {
-    if (_isDisposed) return;
+  Future<void> _connectWebSocket() async {
+    if (_isDisposed || !mounted) return;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
 
-    try {
-      _channel?.sink.close();
-    } catch (_) {}
+    final int epoch = ++_wsEpoch;
 
     try {
-      _channel = WebSocketChannel.connect(Uri.parse('ws://$_serverIp:8765'));
+      await _wsSubscription?.cancel();
+    } catch (_) {}
+    _wsSubscription = null;
+
+    try {
+      await _channel?.sink.close();
+    } catch (_) {}
+    _channel = null;
+
+    try {
+      final channel = WebSocketChannel.connect(Uri.parse('ws://$_serverIp:8765'));
+      await channel.ready.timeout(const Duration(seconds: 4));
+
+      if (_isDisposed || !mounted || epoch != _wsEpoch) {
+        try {
+          await channel.sink.close();
+        } catch (_) {}
+        return;
+      }
+
+      _channel = channel;
+      _reconnectAttempts = 0;
 
       // Identify to backend: viewer mode sends 'viewer' type, stream mode sends 'device'
       if (_cameraMode == CameraMode.liveView) {
-        _channel!.sink.add(jsonEncode({
+        channel.sink.add(jsonEncode({
           'type': 'viewer_identify',
           'role': 'viewer',
           'name': _deviceDisplayName,
@@ -231,7 +292,7 @@ class _CameraScreenState extends State<CameraScreen> {
         // Passive viewer: subscribe to default camera stream
         _sendWsSubscribe('laptop_0');
       } else {
-        _channel!.sink.add(jsonEncode({
+        channel.sink.add(jsonEncode({
           'type': 'device_identify',
           'device_id': _phoneCameraId,
           'name': _deviceDisplayName,
@@ -241,8 +302,17 @@ class _CameraScreenState extends State<CameraScreen> {
         _sendWsSubscribe(_cameraMode == CameraMode.streamPhone ? 'none' : 'laptop_0');
       }
 
-      _channel!.stream.listen((message) {
-        if (!mounted || _isDisposed) return;
+      if (mounted && !_isDisposed && (_statusEndTime == null || DateTime.now().isAfter(_statusEndTime!))) {
+        setState(() {
+          _currentStatusMessage = _baselineService.isCalibrating
+              ? 'Calibrating ($_serverIp)...'
+              : 'Connected ($_serverIp)';
+          _currentStatusColor = Colors.green.withValues(alpha: 0.85);
+        });
+      }
+
+      _wsSubscription = channel.stream.listen((message) {
+        if (!mounted || _isDisposed || epoch != _wsEpoch) return;
 
         // Cancel any pending reconnect on active connection
         _reconnectTimer?.cancel();
@@ -324,31 +394,32 @@ class _CameraScreenState extends State<CameraScreen> {
           debugPrint("Error parsing websocket data: $e");
         }
       }, onError: (e) {
-        debugPrint("WebSocket Error: $e");
-        if (mounted && !_isDisposed) {
+        debugPrint("WebSocket Error ($_serverIp): $e");
+        if (mounted && !_isDisposed && epoch == _wsEpoch) {
           setState(() {
-            _currentStatusMessage = 'Reconnecting to backend...';
-            _currentStatusColor = Colors.orange;
+            _currentStatusMessage = 'Cannot reach $_serverIp:8765 — Retrying... (Tap ⚙️)';
+            _currentStatusColor = Colors.red.shade700.withValues(alpha: 0.9);
           });
-          _scheduleReconnect();
+          _scheduleReconnect(autoDiscover: true);
         }
       }, onDone: () {
-        debugPrint("WebSocket stream closed.");
-        if (mounted && !_isDisposed) {
+        debugPrint("WebSocket stream closed ($_serverIp).");
+        if (mounted && !_isDisposed && epoch == _wsEpoch) {
           setState(() {
-            _currentStatusMessage = 'Reconnecting to backend...';
-            _currentStatusColor = Colors.orange;
+            _currentStatusMessage = 'Disconnected from $_serverIp — Reconnecting...';
+            _currentStatusColor = Colors.orange.withValues(alpha: 0.9);
           });
-          _scheduleReconnect();
+          _scheduleReconnect(autoDiscover: true);
         }
       });
     } catch (e) {
-      if (mounted && !_isDisposed) {
+      debugPrint("WebSocket connect failed ($_serverIp): $e");
+      if (mounted && !_isDisposed && epoch == _wsEpoch) {
         setState(() {
-          _currentStatusMessage = 'Connecting to backend...';
-          _currentStatusColor = Colors.orange;
+          _currentStatusMessage = 'Backend offline / unreachable ($_serverIp) — Tap ⚙️';
+          _currentStatusColor = Colors.red.shade700.withValues(alpha: 0.9);
         });
-        _scheduleReconnect();
+        _scheduleReconnect(autoDiscover: true);
       }
     }
   }
@@ -880,8 +951,10 @@ class _CameraScreenState extends State<CameraScreen> {
   @override
   void dispose() {
     _isDisposed = true;
+    _wsEpoch++;
     _reconnectTimer?.cancel();
     _heartbeatTimer?.cancel();
+    _wsSubscription?.cancel();
     try {
       _phoneCameraController?.stopImageStream();
     } catch (_) {}
@@ -896,39 +969,152 @@ class _CameraScreenState extends State<CameraScreen> {
 
   void _showIpDialog() {
     TextEditingController ipController = TextEditingController(text: _serverIp);
+    bool isScanning = false;
+    String scanNote = '';
     showDialog(
       context: context,
       builder: (context) {
-        return AlertDialog(
-          title: const Text("Set Backend IP Address"),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: ipController,
-                decoration: const InputDecoration(labelText: "IP Address"),
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final lanLabel = _serverConfig.knownLanIp.isNotEmpty
+                ? 'Wi-Fi (${_serverConfig.knownLanIp})'
+                : 'Wi-Fi (Scan)';
+            final tsIp = _serverConfig.knownTailscaleIp.isNotEmpty
+                ? _serverConfig.knownTailscaleIp
+                : '100.97.64.92';
+            return AlertDialog(
+              title: const Text("Set Backend IP Address"),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextField(
+                    controller: ipController,
+                    decoration: const InputDecoration(
+                      labelText: "PC Backend IP Address",
+                      hintText: "e.g. 10.70.121.217 or 100.x.y.z",
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Row(
+                    children: [
+                      ElevatedButton.icon(
+                        icon: isScanning
+                            ? const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(strokeWidth: 2),
+                              )
+                            : const Icon(Icons.radar, size: 16),
+                        label: Text(isScanning ? "Searching..." : "Auto-Find PC"),
+                        onPressed: isScanning
+                            ? null
+                            : () async {
+                                setDialogState(() {
+                                  isScanning = true;
+                                  scanNote = '';
+                                });
+                                final found = await _serverConfig.resolveReachableIp(
+                                  preferredIp: ipController.text.trim(),
+                                );
+                                if (!context.mounted) return;
+                                setDialogState(() {
+                                  isScanning = false;
+                                  if (found != null && found.isNotEmpty) {
+                                    ipController.text = found;
+                                    scanNote = 'Found backend at $found';
+                                  } else {
+                                    scanNote = 'PC backend not found. Start backend on PC & check same Wi-Fi/Tailscale.';
+                                  }
+                                });
+                              },
+                      ),
+                    ],
+                  ),
+                  if (scanNote.isNotEmpty) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      scanNote,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: scanNote.startsWith('Found') ? Colors.green : Colors.redAccent,
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 12),
+                  const Text("Quick Select Preset:", style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Colors.grey)),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      ActionChip(
+                        avatar: const Icon(Icons.wifi, size: 16, color: Colors.blue),
+                        label: Text(lanLabel, style: const TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          if (_serverConfig.knownLanIp.isNotEmpty) {
+                            ipController.text = _serverConfig.knownLanIp;
+                          } else {
+                            setDialogState(() {
+                              scanNote = 'Tap "Auto-Find PC" or check Wi-Fi IP in Dashboard.';
+                            });
+                          }
+                        },
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.vpn_lock, size: 16, color: Colors.green),
+                        label: Text("Tailscale ($tsIp)", style: const TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          ipController.text = tsIp;
+                        },
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.usb, size: 16, color: Colors.purple),
+                        label: const Text("USB (127.0.0.1)", style: TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          ipController.text = "127.0.0.1";
+                        },
+                      ),
+                      ActionChip(
+                        avatar: const Icon(Icons.phone_android, size: 16, color: Colors.orange),
+                        label: const Text("Emulator (10.0.2.2)", style: TextStyle(fontSize: 12)),
+                        onPressed: () {
+                          ipController.text = "10.0.2.2";
+                        },
+                      ),
+                    ],
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              const Text("Tailscale IP: 100.97.64.92\nWi-Fi IP: 10.161.120.217\n10.0.2.2 = Emulator", style: TextStyle(fontSize: 12, color: Colors.grey)),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text("Cancel"),
-            ),
-            ElevatedButton(
-              onPressed: () {
-                setState(() {
-                  _serverIp = ipController.text.trim();
-                });
-                Navigator.pop(context);
-                _startHeartbeat();
-                _connectWebSocket();
-              },
-              child: const Text("Connect"),
-            ),
-          ],
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(context),
+                  child: const Text("Cancel"),
+                ),
+                ElevatedButton(
+                  onPressed: () async {
+                    final nextIp = ipController.text.trim();
+                    if (nextIp.isEmpty) return;
+                    await _serverConfig.saveIp(nextIp);
+                    if (!context.mounted) return;
+                    setState(() {
+                      _serverIp = nextIp;
+                      _reconnectAttempts = 0;
+                      _currentStatusMessage = 'Connecting to $_serverIp...';
+                      _currentStatusColor = Colors.orange.withValues(alpha: 0.85);
+                    });
+                    Navigator.pop(context);
+                    if (_cameraMode == CameraMode.streamPhone) {
+                      _startHeartbeat();
+                    }
+                    _connectWebSocket();
+                  },
+                  child: const Text("Connect"),
+                ),
+              ],
+            );
+          },
         );
       },
     );

@@ -80,6 +80,42 @@ class GestureDetectionLogic {
   String _emergencyPhase = "IDLE"; // "IDLE", "WAIT_CLOSE", "WAIT_OPEN"
   DateTime? _emergencyPhaseTime;
   DateTime? _emergencyStartTime;
+  String? _emergencyHandSide; // "right" or "left"
+
+  bool _isHandRaised(
+    PoseLandmark? wrist,
+    PoseLandmark? elbow,
+    double midShoulderY,
+    double shoulderWidth,
+  ) {
+    if (wrist == null) return false;
+    if (wrist.y < midShoulderY - (shoulderWidth * 0.05)) return true;
+    if (elbow != null &&
+        wrist.y < elbow.y - (shoulderWidth * 0.18) &&
+        wrist.y < midShoulderY + (shoulderWidth * 0.12)) {
+      return true;
+    }
+    return false;
+  }
+
+  String _selectRaisedSide(
+    bool rightUp,
+    bool leftUp, {
+    required bool rightMatches,
+    required bool leftMatches,
+    String? trackedSide,
+  }) {
+    if (rightUp && !leftUp) return "right";
+    if (leftUp && !rightUp) return "left";
+    if (trackedSide == "right" && rightUp && (rightMatches || !leftMatches)) {
+      return "right";
+    }
+    if (trackedSide == "left" && leftUp && (leftMatches || !rightMatches)) {
+      return "left";
+    }
+    if (leftMatches && !rightMatches) return "left";
+    return "right";
+  }
 
   GestureResult detectGesture(Pose pose) {
     if (pose.landmarks.isEmpty) {
@@ -109,9 +145,19 @@ class GestureDetectionLogic {
       return GestureResult.empty;
     }
 
-    // Body scale reference metrics
-    final shoulderWidth = (leftShoulder.x - rightShoulder.x).abs();
-    if (shoulderWidth < 20) {
+    // Body scale reference metrics (supports both normalized 0..1 and pixel coordinates)
+    final shoulderWidth = _distance(
+      leftShoulder.x,
+      leftShoulder.y,
+      rightShoulder.x,
+      rightShoulder.y,
+    );
+    final isNormalizedCoords = leftShoulder.x.abs() <= 2.0 &&
+        leftShoulder.y.abs() <= 2.0 &&
+        rightShoulder.x.abs() <= 2.0 &&
+        rightShoulder.y.abs() <= 2.0;
+    final minShoulderWidth = isNormalizedCoords ? 0.04 : 20.0;
+    if (shoulderWidth < minShoulderWidth) {
       _resetHoldTimers();
       return GestureResult.empty; // Person too small or invalid pose
     }
@@ -119,10 +165,8 @@ class GestureDetectionLogic {
     final midShoulderX = (leftShoulder.x + rightShoulder.x) / 2.0;
     final midShoulderY = (leftShoulder.y + rightShoulder.y) / 2.0;
 
-    double midHipX = midShoulderX;
     double midHipY = midShoulderY + shoulderWidth * 1.5;
     if (leftHip != null && rightHip != null) {
-      midHipX = (leftHip.x + rightHip.x) / 2.0;
       midHipY = (leftHip.y + rightHip.y) / 2.0;
     }
 
@@ -141,11 +185,14 @@ class GestureDetectionLogic {
 
     bool isArmsCrossed = false;
     if (leftWrist != null && rightWrist != null) {
-      final leftOnRightShoulder = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y) < shoulderWidth * 0.45;
-      final rightOnLeftShoulder = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y) < shoulderWidth * 0.45;
-      final wristsNearShoulderLevel = (leftWrist.y - rightShoulder.y).abs() < shoulderWidth * 0.40 &&
-                                      (rightWrist.y - leftShoulder.y).abs() < shoulderWidth * 0.40;
-      if (leftOnRightShoulder && rightOnLeftShoulder && wristsNearShoulderLevel) {
+      final leftToRightSh = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y);
+      final leftToLeftSh = _distance(leftWrist.x, leftWrist.y, leftShoulder.x, leftShoulder.y);
+      final rightToLeftSh = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y);
+      final rightToRightSh = _distance(rightWrist.x, rightWrist.y, rightShoulder.x, rightShoulder.y);
+
+      final leftOnRightShoulder = leftToRightSh < shoulderWidth * 0.48 && leftToRightSh < leftToLeftSh;
+      final rightOnLeftShoulder = rightToLeftSh < shoulderWidth * 0.48 && rightToLeftSh < rightToRightSh;
+      if (leftOnRightShoulder && rightOnLeftShoulder) {
         isArmsCrossed = true;
       }
     }
@@ -153,22 +200,33 @@ class GestureDetectionLogic {
     // -------------------------------------------------------------
     // 1. EMERGENCY HELP: 3 OPEN & CLOSE FIST CYCLES (🖐 -> ✊ -> 🖐 x3)
     // -------------------------------------------------------------
-    if (!_isCoolingDown(DetectedGesture.emergencyHelpWave, now) && _chestPainStage == "IDLE") {
-      final leftHandAboveHead = leftWrist != null && leftWrist.y < leftShoulder.y - (shoulderWidth * 0.15);
-      final rightHandAboveHead = rightWrist != null && rightWrist.y < rightShoulder.y - (shoulderWidth * 0.15);
+    if (!_isCoolingDown(DetectedGesture.emergencyHelpWave, now) && _chestPainStage == "IDLE" && !isArmsCrossed) {
+      final leftHandAboveHead = _isHandRaised(leftWrist, leftElbow, midShoulderY, shoulderWidth);
+      final rightHandAboveHead = _isHandRaised(rightWrist, rightElbow, midShoulderY, shoulderWidth);
 
       if (leftHandAboveHead || rightHandAboveHead) {
-        final isOpen = rightHandAboveHead ? rightOpenPalm : leftOpenPalm;
-        final isFist = rightHandAboveHead ? rightFist : leftFist;
+        final targetRight = _emergencyPhase == "WAIT_CLOSE" ? rightFist : rightOpenPalm;
+        final targetLeft = _emergencyPhase == "WAIT_CLOSE" ? leftFist : leftOpenPalm;
+        final chosenSide = _selectRaisedSide(
+          rightHandAboveHead,
+          leftHandAboveHead,
+          rightMatches: targetRight,
+          leftMatches: targetLeft,
+          trackedSide: _emergencyPhase != "IDLE" ? _emergencyHandSide : null,
+        );
+        final isOpen = chosenSide == "right" ? rightOpenPalm : leftOpenPalm;
+        final isFist = chosenSide == "right" ? rightFist : leftFist;
 
-        // Reset if total interaction takes more than 10 seconds
-        if (_emergencyStartTime != null && now.difference(_emergencyStartTime!).inMilliseconds > 10000) {
+        // Reset if total interaction takes more than 8.5 seconds
+        if (_emergencyStartTime != null && now.difference(_emergencyStartTime!).inMilliseconds > 8500) {
           _emergencyCycles = 0;
           _emergencyPhase = "IDLE";
           _emergencyStartTime = null;
+          _emergencyPhaseTime = null;
+          _emergencyHandSide = null;
         }
 
-        final canShift = (_emergencyPhaseTime == null) || (now.difference(_emergencyPhaseTime!).inMilliseconds >= 120);
+        final canShift = (_emergencyPhaseTime == null) || (now.difference(_emergencyPhaseTime!).inMilliseconds >= 280);
 
         if (_emergencyPhase == "IDLE") {
           if (isOpen) {
@@ -176,6 +234,7 @@ class GestureDetectionLogic {
             _emergencyPhaseTime = now;
             _emergencyStartTime = now;
             _emergencyCycles = 0;
+            _emergencyHandSide = chosenSide;
           }
         } else if (_emergencyPhase == "WAIT_CLOSE") {
           if (isFist && canShift) {
@@ -192,6 +251,7 @@ class GestureDetectionLogic {
               _emergencyPhase = "IDLE";
               _emergencyStartTime = null;
               _emergencyPhaseTime = null;
+              _emergencyHandSide = null;
               _lastTriggered[DetectedGesture.emergencyHelpWave] = now;
               return const GestureResult(
                 gesture: DetectedGesture.emergencyHelpWave,
@@ -224,25 +284,20 @@ class GestureDetectionLogic {
             holdFeedbackText: titleMsg,
             holdColor: Colors.red,
           );
-        } else {
-          return const GestureResult(
-            gesture: DetectedGesture.emergencyHelpWave,
-            eventType: 'emergency_help_wave',
-            displayTitle: '🖐 HAND UP: Open & Close Fist 3x for Help',
-            alertMessage: '',
-            isConfirmed: false,
-            isHolding: true,
-            holdProgress: 0.08,
-            holdFeedbackText: '🖐 HAND UP: Open & Close Fist 3 times for Emergency Help',
-            holdColor: Colors.orange,
-          );
         }
       } else {
         _emergencyCycles = 0;
         _emergencyPhase = "IDLE";
         _emergencyStartTime = null;
         _emergencyPhaseTime = null;
+        _emergencyHandSide = null;
       }
+    } else if (_emergencyPhase != "IDLE") {
+      _emergencyCycles = 0;
+      _emergencyPhase = "IDLE";
+      _emergencyStartTime = null;
+      _emergencyPhaseTime = null;
+      _emergencyHandSide = null;
     }
 
     // -------------------------------------------------------------
@@ -338,16 +393,18 @@ class GestureDetectionLogic {
           _chestFistCycles = 0;
           _chestFistPhase = "WAIT_FIST";
         } else {
-          final leftHandUp = leftWrist != null &&
-              (leftWrist.y < midShoulderY - (shoulderWidth * 0.05) ||
-                  (leftElbow != null && leftWrist.y < leftElbow.y - 25 && leftWrist.y < midShoulderY + 20));
-          final rightHandUp = rightWrist != null &&
-              (rightWrist.y < midShoulderY - (shoulderWidth * 0.05) ||
-                  (rightElbow != null && rightWrist.y < rightElbow.y - 25 && rightWrist.y < midShoulderY + 20));
+          final leftHandUp = _isHandRaised(leftWrist, leftElbow, midShoulderY, shoulderWidth);
+          final rightHandUp = _isHandRaised(rightWrist, rightElbow, midShoulderY, shoulderWidth);
 
           if (rightHandUp || leftHandUp) {
-            final isFist = rightHandUp ? rightFist : leftFist;
-            final isOpen = rightHandUp ? rightOpenPalm : leftOpenPalm;
+            final chosenSide = _selectRaisedSide(
+              rightHandUp,
+              leftHandUp,
+              rightMatches: _chestFistPhase == "WAIT_FIST" ? rightFist : rightOpenPalm,
+              leftMatches: _chestFistPhase == "WAIT_FIST" ? leftFist : leftOpenPalm,
+            );
+            final isFist = chosenSide == "right" ? rightFist : leftFist;
+            final isOpen = chosenSide == "right" ? rightOpenPalm : leftOpenPalm;
             final canShift = (_chestFistPhaseTime == null) ||
                 (now.difference(_chestFistPhaseTime!).inMilliseconds >= 280);
 
@@ -401,9 +458,10 @@ class GestureDetectionLogic {
               holdColor: Colors.deepOrange,
             );
           } else {
-            // Hand not raised yet during Stage 2 - show countdown prompt
+            // Hand not raised yet during Stage 2 - preserve cycle progress while prompting
             final remainingMs = _chestStep2Deadline!.difference(now).inMilliseconds;
             final remainingSec = (remainingMs / 1000.0).clamp(0.0, 8.0).toStringAsFixed(1);
+            final cycleProg = (0.50 + (_chestFistCycles / 3.0) * 0.50).clamp(0.50, 1.0);
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
@@ -411,7 +469,7 @@ class GestureDetectionLogic {
               alertMessage: '',
               isConfirmed: false,
               isHolding: true,
-              holdProgress: 0.50,
+              holdProgress: cycleProg,
               holdFeedbackText: '⚠️ CHEST PAIN (2/2): Raise Hand & Clench (${remainingSec}s left)',
               holdColor: Colors.deepOrange,
             );
@@ -477,43 +535,35 @@ class GestureDetectionLogic {
   }
 
     // -------------------------------------------------------------
-    // 4. WASHROOM / TOILET REQUEST (✌️ 2 Fingers Only OR Pelvic Sign) - Priority: AMBER
+    // 4. WASHROOM / TOILET REQUEST (✌️ 2 Fingers Up) - Priority: AMBER
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.washroomRequest, now)) {
       // 2-Fingers Raised Sign (✌️ Index + Middle UP, pinky curled down)
+      // Raised above chest level (consistent with backend level_1 protocol)
+      final chestTopY = midShoulderY + shoulderWidth * 0.20;
       bool twoFingersRaised = false;
-      if (rightWrist != null && rightElbow != null && rightWrist.y < rightShoulder.y && rightWrist.y < rightElbow.y) {
-        if (rightTwoFinger && !rightOpenPalm) {
+      if (rightWrist != null && rightWrist.y < chestTopY) {
+        if (rightTwoFinger && !rightOpenPalm && !rightWaterSign && !rightFist) {
           twoFingersRaised = true;
         }
       }
-      if (leftWrist != null && leftElbow != null && leftWrist.y < leftShoulder.y && leftWrist.y < leftElbow.y) {
-        if (leftTwoFinger && !leftOpenPalm) {
+      if (leftWrist != null && leftWrist.y < chestTopY) {
+        if (leftTwoFinger && !leftOpenPalm && !leftWaterSign && !leftFist) {
           twoFingersRaised = true;
         }
       }
 
-      // Hand on lower abdomen (pelvic area)
-      bool handOnAbdomen = false;
-      if (leftWrist != null) {
-        final dist = _distance(leftWrist.x, leftWrist.y, midHipX, midHipY);
-        if (dist < shoulderWidth * 0.4) handOnAbdomen = true;
-      }
-      if (rightWrist != null) {
-        final dist = _distance(rightWrist.x, rightWrist.y, midHipX, midHipY);
-        if (dist < shoulderWidth * 0.4) handOnAbdomen = true;
-      }
-
-      // CRITICAL GUARD: If ANY raised hand is an open palm (🖐), fist (✊), water sign, or active emergency/chest/blanket phase, STRICTLY CANCEL washroom!
-      if ((rightWrist != null && rightWrist.y < rightShoulder.y && (rightOpenPalm || rightFist || rightWaterSign)) ||
-          (leftWrist != null && leftWrist.y < leftShoulder.y && (leftOpenPalm || leftFist || leftWaterSign)) ||
-          (_emergencyPhase != "IDLE" || _chestPainStage != "IDLE" || _blanketGestureStart != null)) {
+      // Cancel washroom if higher-priority gesture or crossed arms/water is active
+      if (_emergencyPhase != "IDLE" ||
+          _chestPainStage != "IDLE" ||
+          _blanketGestureStart != null ||
+          isArmsCrossed ||
+          _waterGestureStart != null) {
         twoFingersRaised = false;
-        handOnAbdomen = false;
         _washroomGestureStart = null;
       }
 
-      if (twoFingersRaised || handOnAbdomen) {
+      if (twoFingersRaised) {
         _washroomGestureStart ??= now;
         final elapsed = now.difference(_washroomGestureStart!).inMilliseconds;
         final progress = (elapsed / holdDurationMs).clamp(0.0, 1.0);
@@ -521,27 +571,25 @@ class GestureDetectionLogic {
         if (elapsed >= holdDurationMs) {
           _washroomGestureStart = null;
           _lastTriggered[DetectedGesture.washroomRequest] = now;
-          final desc = twoFingersRaised ? '2-finger sign' : 'pelvic sign';
-          return GestureResult(
+          return const GestureResult(
             gesture: DetectedGesture.washroomRequest,
             eventType: 'washroom_request',
             displayTitle: '🚻 WASHROOM ASSISTANCE REQUESTED',
-            alertMessage: 'Patient showed $desc for 6 seconds. Toilet / washroom assistance needed.',
+            alertMessage: 'Patient showed 2-finger sign for 6 seconds. Toilet / washroom assistance needed.',
             isConfirmed: true,
             holdProgress: 1.0,
           );
         } else {
           final elapsedSec = (elapsed / 1000.0).toStringAsFixed(1);
-          final desc = twoFingersRaised ? '✌️ 2 FINGERS' : 'PELVIC HAND';
           return GestureResult(
             gesture: DetectedGesture.washroomRequest,
             eventType: 'washroom_request',
-            displayTitle: 'HOLDING: Washroom Request ($desc)',
+            displayTitle: 'HOLDING: Washroom Request (✌️ 2 FINGERS)',
             alertMessage: '',
             isConfirmed: false,
             isHolding: true,
             holdProgress: progress,
-            holdFeedbackText: 'HOLD ($elapsedSec s / 6.0s): 🚻 WASHROOM REQUEST ($desc)',
+            holdFeedbackText: 'HOLD ($elapsedSec s / 6.0s): 🚻 WASHROOM REQUEST (✌️ 2 FINGERS)',
             holdColor: Colors.amber.shade800,
           );
         }
@@ -607,6 +655,7 @@ class GestureDetectionLogic {
     _emergencyPhase = "IDLE";
     _emergencyPhaseTime = null;
     _emergencyStartTime = null;
+    _emergencyHandSide = null;
   }
 
   bool _isCoolingDown(DetectedGesture gesture, DateTime now) {
@@ -662,11 +711,9 @@ class GestureDetectionLogic {
     if (pinky != null) {
       final pinkyUp = pinky.y < wrist.y - (shoulderWidth * 0.08);
       final span = _distance(index.x, index.y, pinky.x, pinky.y);
-      if (pinkyUp && span > (shoulderWidth * 0.15)) {
-        return true;
-      }
+      return pinkyUp && span > (shoulderWidth * 0.15);
     }
-    // If pinky is missing or low confidence, default to open palm so it won't be mistaken for 1-finger
+    // If pinky is missing or low confidence, fallback to open palm
     return true;
   }
 

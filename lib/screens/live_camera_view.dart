@@ -7,6 +7,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:intl/intl.dart';
 import '../models/patient.dart';
 import '../services/auth_service.dart';
+import '../services/server_config_service.dart';
 
 class LiveCameraView extends StatefulWidget {
   final Patient patient;
@@ -19,21 +20,31 @@ class LiveCameraView extends StatefulWidget {
 
 class _LiveCameraViewState extends State<LiveCameraView> {
   final AuthService _authService = AuthService();
+  final ServerConfigService _serverConfig = ServerConfigService.instance;
+  http.Client? _httpClient;
   StreamSubscription? _mjpegSubscription;
   Uint8List? _latestFrame;
   bool _isError = false;
   bool _isTargetLocked = false;
 
+  String get _baseHttpUrl => _serverConfig.httpBaseUrl;
+
   @override
   void initState() {
     super.initState();
+    _initAndConnect();
+  }
+
+  Future<void> _initAndConnect() async {
+    await _serverConfig.resolveReachableIp(preferredIp: _serverConfig.activeIp);
+    if (!mounted) return;
     _startMjpegStream();
     _checkInitialTargetStatus();
   }
 
   Future<void> _checkInitialTargetStatus() async {
     try {
-      final url = Uri.parse('http://100.97.64.92:8000/cameras/target/status?camera_id=${widget.patient.deviceId}');
+      final url = Uri.parse('$_baseHttpUrl/cameras/target/status?camera_id=${widget.patient.deviceId}');
       final resp = await http.get(url).timeout(const Duration(seconds: 2));
       if (resp.statusCode == 200) {
         final data = jsonDecode(resp.body);
@@ -46,7 +57,7 @@ class _LiveCameraViewState extends State<LiveCameraView> {
 
   Future<void> _lockTargetAt(double normX, double normY) async {
     try {
-      final url = Uri.parse('http://100.97.64.92:8000/cameras/target/lock');
+      final url = Uri.parse('$_baseHttpUrl/cameras/target/lock');
       final resp = await http.post(
         url,
         headers: {'Content-Type': 'application/json'},
@@ -73,7 +84,7 @@ class _LiveCameraViewState extends State<LiveCameraView> {
   Future<void> _toggleTargetLock() async {
     if (_isTargetLocked) {
       try {
-        final url = Uri.parse('http://100.97.64.92:8000/cameras/target/unlock');
+        final url = Uri.parse('$_baseHttpUrl/cameras/target/unlock');
         await http.post(
           url,
           headers: {'Content-Type': 'application/json'},
@@ -99,20 +110,25 @@ class _LiveCameraViewState extends State<LiveCameraView> {
   @override
   void dispose() {
     _mjpegSubscription?.cancel();
+    _httpClient?.close();
     super.dispose();
   }
 
   Future<void> _startMjpegStream() async {
     try {
+      await _mjpegSubscription?.cancel();
+      _httpClient?.close();
+      _httpClient = http.Client();
+      if (mounted) setState(() => _isError = false);
+
       final token = await _authService.getCurrentUser()?.getIdToken() ?? 'valid-token';
-      // IP is set to Laptop Tailscale IP (Permanent & Global)
-      final url = Uri.parse('http://100.97.64.92:8000/cameras/${widget.patient.deviceId}/stream?token=$token');
-      
+      final url = Uri.parse('$_baseHttpUrl/cameras/${widget.patient.deviceId}/stream?token=$token');
+
       final request = http.Request('GET', url);
-      final response = await http.Client().send(request);
+      final response = await _httpClient!.send(request).timeout(const Duration(seconds: 5));
 
       if (response.statusCode != 200) {
-        setState(() => _isError = true);
+        if (mounted) setState(() => _isError = true);
         return;
       }
 
@@ -183,10 +199,22 @@ class _LiveCameraViewState extends State<LiveCameraView> {
               color: Colors.black,
               width: double.infinity,
               child: _isError
-                  ? const Center(
-                      child: Text(
-                        'Camera Unavailable',
-                        style: TextStyle(color: Colors.white, fontSize: 18),
+                  ? Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            'Camera Unavailable (${_serverConfig.activeIp}:8000)',
+                            style: const TextStyle(color: Colors.white, fontSize: 16),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 10),
+                          ElevatedButton.icon(
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Retry Connection'),
+                            onPressed: _initAndConnect,
+                          ),
+                        ],
                       ),
                     )
                   : _latestFrame == null

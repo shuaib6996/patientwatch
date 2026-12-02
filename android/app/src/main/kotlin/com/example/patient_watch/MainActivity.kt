@@ -1,5 +1,6 @@
 package com.example.patient_watch
 
+import android.content.Context
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
@@ -16,7 +17,15 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
-            if (call.method == "getDeviceModel") {
+            if (call.method == "getSavedServerIp") {
+                val prefs = getSharedPreferences("patient_watch_prefs", Context.MODE_PRIVATE)
+                result.success(prefs.getString("server_ip", null))
+            } else if (call.method == "saveServerIp") {
+                val ip = call.argument<String>("ip") ?: ""
+                val prefs = getSharedPreferences("patient_watch_prefs", Context.MODE_PRIVATE)
+                prefs.edit().putString("server_ip", ip.trim()).apply()
+                result.success(true)
+            } else if (call.method == "getDeviceModel") {
                 try {
                     val manufacturer = android.os.Build.MANUFACTURER
                     val model = android.os.Build.MODEL
