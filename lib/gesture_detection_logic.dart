@@ -183,17 +183,27 @@ class GestureDetectionLogic {
     final leftTwoFinger = _isTwoFinger(leftWrist, leftIndex, leftPinky, leftThumb, shoulderWidth);
     final rightTwoFinger = _isTwoFinger(rightWrist, rightIndex, rightPinky, rightThumb, shoulderWidth);
 
+    // Strict shoulder-level X-Crossed Arms (geometrically disjoint from chest center)
     bool isArmsCrossed = false;
     if (leftWrist != null && rightWrist != null) {
-      final leftToRightSh = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y);
-      final leftToLeftSh = _distance(leftWrist.x, leftWrist.y, leftShoulder.x, leftShoulder.y);
-      final rightToLeftSh = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y);
-      final rightToRightSh = _distance(rightWrist.x, rightWrist.y, rightShoulder.x, rightShoulder.y);
+      final maxDy = shoulderWidth * 0.28;
+      final maxChestY = midShoulderY + shoulderWidth * 0.24;
+      final shouldersHeightOk = (leftWrist.y - rightShoulder.y).abs() < maxDy &&
+          (rightWrist.y - leftShoulder.y).abs() < maxDy &&
+          leftWrist.y < maxChestY &&
+          rightWrist.y < maxChestY;
+      final horizontalSpreadOk = (leftWrist.x - rightWrist.x).abs() > shoulderWidth * 0.26;
+      if (shouldersHeightOk && horizontalSpreadOk) {
+        final leftToRightSh = _distance(leftWrist.x, leftWrist.y, rightShoulder.x, rightShoulder.y);
+        final leftToLeftSh = _distance(leftWrist.x, leftWrist.y, leftShoulder.x, leftShoulder.y);
+        final rightToLeftSh = _distance(rightWrist.x, rightWrist.y, leftShoulder.x, leftShoulder.y);
+        final rightToRightSh = _distance(rightWrist.x, rightWrist.y, rightShoulder.x, rightShoulder.y);
 
-      final leftOnRightShoulder = leftToRightSh < shoulderWidth * 0.48 && leftToRightSh < leftToLeftSh;
-      final rightOnLeftShoulder = rightToLeftSh < shoulderWidth * 0.48 && rightToLeftSh < rightToRightSh;
-      if (leftOnRightShoulder && rightOnLeftShoulder) {
-        isArmsCrossed = true;
+        final leftOnRightShoulder = leftToRightSh < shoulderWidth * 0.42 && leftToRightSh < leftToLeftSh * 0.85;
+        final rightOnLeftShoulder = rightToLeftSh < shoulderWidth * 0.42 && rightToLeftSh < rightToRightSh * 0.85;
+        if (leftOnRightShoulder && rightOnLeftShoulder) {
+          isArmsCrossed = true;
+        }
       }
     }
 
@@ -216,6 +226,17 @@ class GestureDetectionLogic {
         );
         final isOpen = chosenSide == "right" ? rightOpenPalm : leftOpenPalm;
         final isFist = chosenSide == "right" ? rightFist : leftFist;
+        final isWater = chosenSide == "right" ? rightWaterSign : leftWaterSign;
+        final isTwo = chosenSide == "right" ? rightTwoFinger : leftTwoFinger;
+
+        // Yield immediately if no fist clench yet and user is expressing Water ('W') or Washroom (✌️)
+        if (_emergencyPhase == "WAIT_CLOSE" && _emergencyCycles == 0 && (isWater || isTwo)) {
+          _emergencyCycles = 0;
+          _emergencyPhase = "IDLE";
+          _emergencyStartTime = null;
+          _emergencyPhaseTime = null;
+          _emergencyHandSide = null;
+        }
 
         // Reset if total interaction takes more than 8.5 seconds
         if (_emergencyStartTime != null && now.difference(_emergencyStartTime!).inMilliseconds > 8500) {
@@ -226,7 +247,7 @@ class GestureDetectionLogic {
           _emergencyHandSide = null;
         }
 
-        final canShift = (_emergencyPhaseTime == null) || (now.difference(_emergencyPhaseTime!).inMilliseconds >= 280);
+        final canShift = (_emergencyPhaseTime == null) || (now.difference(_emergencyPhaseTime!).inMilliseconds >= 250);
 
         if (_emergencyPhase == "IDLE") {
           if (isOpen) {
@@ -302,14 +323,25 @@ class GestureDetectionLogic {
 
     // -------------------------------------------------------------
     // 2. CHEST PAIN DISTRESS: 2-STAGE CLINICAL VERIFICATION PROTOCOL
-    //    Step 1: BOTH HANDS placed on Chest for 3.0 seconds
+    //    Step 1: BOTH HANDS placed cleanly on Chest Center for 3.0s
     //    Step 2: Raise 1 HAND and CLENCH FIST 3 times (3 baar muththi band)
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.chestPainDistress, now) && !isArmsCrossed) {
-      final chestDistThresh = shoulderWidth * 0.45;
-      final leftOnChest = leftWrist != null && _distance(leftWrist.x, leftWrist.y, chestX, chestY) < chestDistThresh;
-      final rightOnChest = rightWrist != null && _distance(rightWrist.x, rightWrist.y, chestX, chestY) < chestDistThresh;
-      final bothOnChest = leftOnChest && rightOnChest;
+      final chestDistThresh = shoulderWidth * 0.36;
+      final chestMinY = midShoulderY + shoulderWidth * 0.22;
+      final chestMaxXOff = shoulderWidth * 0.36;
+      final leftOnChest = leftWrist != null &&
+          leftWrist.y >= chestMinY &&
+          (leftWrist.x - midShoulderX).abs() < chestMaxXOff &&
+          _distance(leftWrist.x, leftWrist.y, chestX, chestY) < chestDistThresh;
+      final rightOnChest = rightWrist != null &&
+          rightWrist.y >= chestMinY &&
+          (rightWrist.x - midShoulderX).abs() < chestMaxXOff &&
+          _distance(rightWrist.x, rightWrist.y, chestX, chestY) < chestDistThresh;
+      final wristsClustered = leftWrist != null &&
+          rightWrist != null &&
+          _distance(leftWrist.x, leftWrist.y, rightWrist.x, rightWrist.y) < shoulderWidth * 0.55;
+      final bothOnChest = leftOnChest && rightOnChest && wristsClustered && (_blanketGestureStart == null);
 
       // --- STAGE 1: Both Hands on Chest (3.0s Hold) ---
       if (_chestPainStage == "IDLE") {
@@ -327,7 +359,7 @@ class GestureDetectionLogic {
           if (elapsed < chestBothHandsHoldMs) {
             final elapsedSec = (elapsed / 1000.0).toStringAsFixed(1);
             final reqSec = (chestBothHandsHoldMs / 1000.0).toStringAsFixed(1);
-            final progress = (elapsed / chestBothHandsHoldMs * 0.50).clamp(0.0, 0.50);
+            final progress = (elapsed / chestBothHandsHoldMs * 0.50).clamp(0.05, 0.50);
             return GestureResult(
               gesture: DetectedGesture.chestPainDistress,
               eventType: 'chest_pain_distress',
@@ -406,7 +438,7 @@ class GestureDetectionLogic {
             final isFist = chosenSide == "right" ? rightFist : leftFist;
             final isOpen = chosenSide == "right" ? rightOpenPalm : leftOpenPalm;
             final canShift = (_chestFistPhaseTime == null) ||
-                (now.difference(_chestFistPhaseTime!).inMilliseconds >= 280);
+                (now.difference(_chestFistPhaseTime!).inMilliseconds >= 250);
 
             if (_chestFistPhase == "WAIT_FIST") {
               if (isFist && canShift) {
@@ -491,17 +523,19 @@ class GestureDetectionLogic {
     // -------------------------------------------------------------
     // 3. WATER REQUEST (ASL 'W' Sign: 3 Fingers Up, Thumb & Pinky Joined) - 6s Hold
     // -------------------------------------------------------------
+    final bool emergencyCommitted = (_emergencyCycles > 0) || (_emergencyPhase == "WAIT_OPEN");
+    final chestTopY = midShoulderY + shoulderWidth * 0.20;
     if (!_isCoolingDown(DetectedGesture.waterRequest, now)) {
-      if (_emergencyPhase != "IDLE" || _chestPainStage != "IDLE" || isArmsCrossed) {
+      if (emergencyCommitted || _chestPainStage != "IDLE" || isArmsCrossed || _blanketGestureStart != null) {
         _waterGestureStart = null;
       } else {
-        final rightWater = rightWaterSign && rightWrist != null && rightWrist.y < midHipY;
-        final leftWater = leftWaterSign && leftWrist != null && leftWrist.y < midHipY;
+        final rightWater = rightWaterSign && rightWrist != null && rightWrist.y < chestTopY;
+        final leftWater = leftWaterSign && leftWrist != null && leftWrist.y < chestTopY;
 
         if (rightWater || leftWater) {
           _waterGestureStart ??= now;
           final elapsed = now.difference(_waterGestureStart!).inMilliseconds;
-          final progress = (elapsed / waterHoldDurationMs).clamp(0.0, 1.0);
+          final progress = (elapsed / waterHoldDurationMs).clamp(0.05, 1.0);
 
         if (elapsed >= waterHoldDurationMs) {
           _waterGestureStart = null;
@@ -540,7 +574,6 @@ class GestureDetectionLogic {
     if (!_isCoolingDown(DetectedGesture.washroomRequest, now)) {
       // 2-Fingers Raised Sign (✌️ Index + Middle UP, pinky curled down)
       // Raised above chest level (consistent with backend level_1 protocol)
-      final chestTopY = midShoulderY + shoulderWidth * 0.20;
       bool twoFingersRaised = false;
       if (rightWrist != null && rightWrist.y < chestTopY) {
         if (rightTwoFinger && !rightOpenPalm && !rightWaterSign && !rightFist) {
@@ -554,7 +587,7 @@ class GestureDetectionLogic {
       }
 
       // Cancel washroom if higher-priority gesture or crossed arms/water is active
-      if (_emergencyPhase != "IDLE" ||
+      if (emergencyCommitted ||
           _chestPainStage != "IDLE" ||
           _blanketGestureStart != null ||
           isArmsCrossed ||
@@ -566,7 +599,7 @@ class GestureDetectionLogic {
       if (twoFingersRaised) {
         _washroomGestureStart ??= now;
         final elapsed = now.difference(_washroomGestureStart!).inMilliseconds;
-        final progress = (elapsed / holdDurationMs).clamp(0.0, 1.0);
+        final progress = (elapsed / holdDurationMs).clamp(0.05, 1.0);
 
         if (elapsed >= holdDurationMs) {
           _washroomGestureStart = null;
@@ -599,13 +632,18 @@ class GestureDetectionLogic {
     }
 
     // -------------------------------------------------------------
-    // 5. BLANKET / COLD (Crossed Hands on Shoulders) - 6s Hold - Priority: TEAL
+    // 5. BLANKET / COLD (Crossed Hands on Opposite Shoulders) - 6s Hold - Priority: TEAL
     // -------------------------------------------------------------
     if (!_isCoolingDown(DetectedGesture.blanketRequest, now)) {
-      if (isArmsCrossed) {
+      if (emergencyCommitted ||
+          _chestPainStage == "WAIT_RAISED_FIST" ||
+          _waterGestureStart != null ||
+          _washroomGestureStart != null) {
+        _blanketGestureStart = null;
+      } else if (isArmsCrossed) {
         _blanketGestureStart ??= now;
         final elapsed = now.difference(_blanketGestureStart!).inMilliseconds;
-        final progress = (elapsed / blanketHoldDurationMs).clamp(0.0, 1.0);
+        final progress = (elapsed / blanketHoldDurationMs).clamp(0.05, 1.0);
 
         if (elapsed >= blanketHoldDurationMs) {
           _blanketGestureStart = null;
